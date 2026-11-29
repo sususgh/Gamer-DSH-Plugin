@@ -31,7 +31,8 @@
     "docs/runtime-protocol-v1.md",
     "locale",
     "start-windows.bat",
-    "start-linux.sh"
+    "start-linux.sh",
+    "docs/diagnostics.md"
   ],
   "exports": {
     ".": "./dsh/index.js",
