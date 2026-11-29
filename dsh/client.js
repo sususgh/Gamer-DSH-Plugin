@@ -7,7 +7,7 @@ window.__ModuleLoader__.load({
 
     const COPY = {
       zh: {
-        title: 'Gamer 游戏智能体', subtitle: 'PC 游戏控制中心 · Android 手机伴侣', version: '版本 1.0.7',
+        title: 'Gamer 游戏智能体', subtitle: 'PC 游戏控制中心 · Android 手机伴侣', version: '版本 1.0.8',
         overview: '运行状态', ready: 'DSH 插件入口已加载',
         desktop: '桌面端控制台', desktopValue: '界面框架已提供，游戏运行时尚未接入',
         android: 'Android 手机伴侣', androidValue: '通信服务尚未接入',
@@ -23,7 +23,7 @@ window.__ModuleLoader__.load({
         status: '未连接', noGameControl: '当前版本不会控制游戏或发送键鼠/触控指令。'
       },
       en: {
-        title: 'Gamer AI Agent', subtitle: 'PC game control center · Android companion', version: 'Version 1.0.7',
+        title: 'Gamer AI Agent', subtitle: 'PC game control center · Android companion', version: 'Version 1.0.8',
         overview: 'Runtime status', ready: 'Native DSH plugin entry loaded',
         desktop: 'Desktop control center', desktopValue: 'UI shell is present; game runtime is not connected',
         android: 'Android companion', androidValue: 'Communication service is not connected',
@@ -39,6 +39,32 @@ window.__ModuleLoader__.load({
         status: 'Disconnected', noGameControl: 'This release does not control games or send keyboard, mouse or touch input.'
       }
     };
+
+
+    const DIAGNOSTIC_KEY = 'gamer.diagnostics.v1';
+    const DIAGNOSTIC_LIMIT = 300;
+    function redactDiagnostic(value) {
+      return String(value ?? '')
+        .replace(/(api[_-]?key|token|authorization|password|secret)(\\s*[:=]\\s*)[^\\s,;]+/ig, '$1$2[REDACTED]')
+        .replace(/([?&](?:token|key|secret|code)=)[^&\\s]+/ig, '$1[REDACTED]')
+        .slice(0, 4000);
+    }
+    function readDiagnostics() {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(DIAGNOSTIC_KEY) || '[]');
+        return Array.isArray(parsed) ? parsed.slice(-DIAGNOSTIC_LIMIT) : [];
+      } catch { return []; }
+    }
+    function recordDiagnostic(level, code, message, details = '') {
+      const entries = readDiagnostics();
+      entries.push({
+        id: Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8),
+        time: new Date().toISOString(), level, code,
+        message: redactDiagnostic(message), details: redactDiagnostic(details)
+      });
+      try { localStorage.setItem(DIAGNOSTIC_KEY, JSON.stringify(entries.slice(-DIAGNOSTIC_LIMIT))); } catch {}
+      window.dispatchEvent(new Event('gamer:diagnostic-update'));
+    }
 
     function StatusTile({ label, value }) {
       return h('div', {
@@ -60,10 +86,41 @@ window.__ModuleLoader__.load({
       const [error, setError] = React.useState('');
       const [busy, setBusy] = React.useState(false);
       const [addresses, setAddresses] = React.useState([]);
+      const [diagnostics, setDiagnostics] = React.useState(() => readDiagnostics());
       const [port, setPort] = React.useState(() => { try { return localStorage.getItem('gamer.desktop.port') || '8765'; } catch { return '8765'; } });
       const c = COPY[language];
       const validPort = /^([1-9][0-9]{0,4})$/.test(port) && Number(port) <= 65535;
       const base = 'http://127.0.0.1:' + (validPort ? port : '8765');
+
+
+      React.useEffect(() => {
+        const refreshDiagnostics = () => setDiagnostics(readDiagnostics());
+        const onWindowError = (event) => recordDiagnostic('error', 'UI_UNCAUGHT_ERROR', event.message || 'Uncaught UI error', event.error?.stack || (event.filename ? event.filename + ':' + event.lineno : ''));
+        const onRejection = (event) => recordDiagnostic('error', 'UI_UNHANDLED_REJECTION', event.reason?.message || String(event.reason || 'Unhandled promise rejection'), event.reason?.stack || '');
+        window.addEventListener('gamer:diagnostic-update', refreshDiagnostics);
+        window.addEventListener('error', onWindowError);
+        window.addEventListener('unhandledrejection', onRejection);
+        return () => {
+          window.removeEventListener('gamer:diagnostic-update', refreshDiagnostics);
+          window.removeEventListener('error', onWindowError);
+          window.removeEventListener('unhandledrejection', onRejection);
+        };
+      }, []);
+      const exportDiagnostics = () => {
+        const blob = new Blob([JSON.stringify(readDiagnostics(), null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a'); link.href = url;
+        link.download = 'gamer-diagnostics-' + new Date().toISOString().replace(/[:.]/g, '-') + '.json';
+        link.click(); URL.revokeObjectURL(url);
+      };
+      const copyDiagnostics = async () => {
+        try { await navigator.clipboard.writeText(JSON.stringify(readDiagnostics(), null, 2)); }
+        catch { recordDiagnostic('warning', 'CLIPBOARD_UNAVAILABLE', 'Clipboard API unavailable; use Export JSON instead.'); }
+      };
+      const clearDiagnostics = () => {
+        try { localStorage.removeItem(DIAGNOSTIC_KEY); } catch {}
+        setDiagnostics([]);
+      };
 
       const generateQr = React.useCallback(async (selectedHost) => {
         if (!selectedHost) return;
@@ -82,6 +139,7 @@ window.__ModuleLoader__.load({
           setRemaining(Math.max(0, Math.floor((data.expiresAt - Date.now()) / 1000)));
           setPairState('二维码已生成 · 等待手机扫码');
         } catch (e) {
+          recordDiagnostic('error', 'QR_GENERATION_FAILED', e.message || String(e), e.stack || '');
           setQr(''); setPairState('二维码生成失败'); setError(e.message || String(e));
         } finally { setBusy(false); }
       }, [base]);
@@ -130,7 +188,7 @@ window.__ModuleLoader__.load({
         try {
           await fetch(base + '/api/pairing/stop', { method: 'POST' });
           setQr(''); setRemaining(0); setPairState('二维码已撤销');
-        } catch (e) { setError('撤销失败：' + (e.message || String(e))); }
+        } catch (e) { recordDiagnostic('error', 'PAIRING_REVOKE_FAILED', e.message || String(e), e.stack || ''); setError('撤销失败：' + (e.message || String(e))); }
       };
 
       return h('section', { style: { display: 'flex', flexDirection: 'column', gap: '18px', width: '100%', color: 'var(--dsw-alias-label-primary, inherit)' } },
@@ -178,6 +236,24 @@ window.__ModuleLoader__.load({
             qr ? h('img', { src: qr, alt: 'Gamer 一次性设备配对二维码', style: { width: '100%', maxWidth: '190px', imageRendering: 'pixelated' } }) : h('div', { style: { fontSize: '12px', color: 'var(--dsw-alias-label-tertiary, #888)', textAlign: 'center' } }, '等待真实二维码…'),
             h('div', { style: { fontSize: '12px', fontWeight: 650 } }, qr ? 'QR · READY' : 'QR · PENDING')
           )
+        ),
+        h('section', { style: { padding: '14px', borderRadius: '12px', border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.22))' } },
+          h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' } },
+            h('div', { style: { fontSize: '14px', fontWeight: 700 } }, '错误记录器 / Diagnostics · ' + diagnostics.length + '/' + DIAGNOSTIC_LIMIT),
+            h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+              h('button', { type: 'button', onClick: exportDiagnostics }, '导出 JSON'),
+              h('button', { type: 'button', onClick: copyDiagnostics }, '复制日志'),
+              h('button', { type: 'button', onClick: clearDiagnostics, disabled: diagnostics.length === 0 }, '清空日志')
+            )
+          ),
+          h('p', { style: { fontSize: '12px', lineHeight: 1.6, color: 'var(--dsw-alias-label-secondary, #777)' } }, '自动记录二维码、网络、配对服务及未捕获异常。日志保存在当前 DSH 浏览器本地，最多保留 300 条；导出 JSON 后可发给开发者分析。密钥和令牌会尝试脱敏。'),
+          diagnostics.length ? h('div', { style: { maxHeight: '260px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '7px' } },
+            ...diagnostics.slice().reverse().slice(0, 30).map(item => h('div', { key: item.id, style: { padding: '9px', borderRadius: '8px', background: 'var(--dsw-alias-bg-layer-2, rgba(127,127,127,.06))', fontSize: '11px', lineHeight: 1.5, overflowWrap: 'anywhere' } },
+              h('div', { style: { fontWeight: 700 } }, '[' + item.level.toUpperCase() + '] ' + item.code + ' · ' + item.time),
+              h('div', null, item.message),
+              item.details ? h('pre', { style: { whiteSpace: 'pre-wrap', margin: '5px 0 0', fontSize: '10px' } }, item.details) : null
+            ))
+          ) : h('div', { style: { fontSize: '12px', color: 'var(--dsw-alias-label-tertiary, #888)' } }, '目前没有记录到错误。')
         ),
         h('section', { style: { padding: '14px', borderRadius: '12px', background: 'var(--dsw-alias-bg-layer-2, rgba(127,127,127,.06))' } },
           h('div', { style: { fontSize: '13px', fontWeight: 700, marginBottom: '5px' } }, c.overview),
